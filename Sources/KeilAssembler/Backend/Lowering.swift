@@ -543,6 +543,17 @@ extension Lowering {
                 Emitter.storeRegister(14, from: "w11", into: &builder)
             }
             Emitter.trace(line: sourceLine, storeAddressRegister: nil, storeWidth: 0, into: &builder)
+            // Spec §9 D9: `STOP B STOP` is the conventional Keil halt. An
+            // unconditional `B` to its own address ends the run after tracing the
+            // line once, instead of spinning into the step limit (§7.8). Only where
+            // no callee frame can be open: `Larmd_exit` pops the host prologue's
+            // frames, so inside a subroutine it stays a loop, like a conditional
+            // or multi-instruction one.
+            if instruction.mnemonic == .b, instruction.condition == .al,
+               symbols.labels[name] == address, !frame.contains(.inCallee) {
+                builder.instruction("b       Larmd_exit")
+                return
+            }
             builder.instruction("\(pad(instruction.mnemonic == .bl ? "bl" : "b"))\(Emitter.armLabel(name))")
             return
 

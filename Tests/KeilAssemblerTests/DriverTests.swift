@@ -157,6 +157,22 @@ END
     #expect(FileManager.default.fileExists(atPath: result.runDirectory.path) == false)
 }
 
+@Test func aConditionalSelfBranchIsNotTreatedAsAHalt() throws {
+    // Spec §9 D9 special-cases only the unconditional `B` to itself; an
+    // always-taken `BEQ` to itself is an ordinary loop and hits the limit.
+    let result = try Driver().run(source: """
+        AREA PROGRAM, CODE, READONLY
+        ENTRY
+
+    MAIN
+    CMP R0, R0
+    HALT BEQ HALT
+    END
+    """, preload: MemoryPreload(), maxSteps: 500)
+    #expect(result.hitStepLimit)
+    #expect(result.snapshots.count == 500)
+}
+
 // MARK: - Stale run directories from a force-quit or crashed app
 
 @Test func removeStaleRunDirectoriesDeletesOnlyOldOnes() throws {
