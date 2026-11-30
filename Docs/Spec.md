@@ -423,6 +423,8 @@ Three entry points, plus one BSS symbol:
 
 - `void *armd_init(void)` — `mmap(NULL, 4 GiB, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE|MAP_NORESERVE, -1, 0)`, read `image.bin` and copy each blob to its ARM7 address in file order (§5.3), set `armd_state.r[13] = ARM7_STACK_TOP`, open `trace.bin`, return the base. A missing `image.bin` is not an error; memory is simply all zero.
 - `void armd_trace(uint32_t line, uint32_t storeAddr, uint32_t storeWidth)` — append a record.
+  Once `ARMD_MAX_STEPS` records have been written, it prints a step-limit message to stderr,
+  calls `armd_fini`, and exits 3; if a record cannot be written (a full disk), it exits 4.
 - `void armd_fini(void)` — flush and close.
 - `struct ARMdState armd_state;`
 
