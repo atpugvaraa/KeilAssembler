@@ -132,7 +132,30 @@ END
     // behaviour, so nothing else in this suite would ever catch a regression
     // here — armd_rt.c and the emitted assembly should build clean under real
     // warnings, not just "no errors".
-    let arguments = Driver.clangBuildArguments(executable: "/tmp/out", assembly: "/tmp/a.s", runtime: "/tmp/rt.c")
+    let arguments = Driver.clangBuildArguments(
+        executable: "/tmp/out", assembly: "/tmp/a.s", runtime: "/tmp/rt.c", maxSteps: 1000
+    )
     #expect(arguments.contains("-Wall"))
     #expect(arguments.contains("-Wextra"))
+    #expect(arguments.contains("-DARMD_MAX_STEPS=1000u"))
 }
+
+// MARK: - Step limit: an endless program must not fill the disk (Spec §7.8)
+
+@Test func anEndlessLoopStopsAtTheStepLimitAndKeepsItsTrace() throws {
+    // A run with no reachable end once wrote a 75 GB trace.bin. The runtime
+    // now exits 3 after `maxSteps` records, and the trace still decodes so the
+    // user can see where it was spinning.
+    let result = try Driver().run(source: """
+        AREA PROGRAM, CODE, READONLY
+        ENTRY
+
+    LOOP ADD R0, R0, #1
+    B LOOP
+    END
+    """, preload: MemoryPreload(), maxSteps: 1000)
+    #expect(result.hitStepLimit)
+    #expect(result.exitCode == 3)
+    #expect(result.snapshots.count == 1000)
+}
+

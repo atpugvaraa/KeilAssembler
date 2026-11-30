@@ -435,6 +435,21 @@ mapped natively.
 
 Mach-O prefixes C symbols with an underscore: `_armd_init`, `_armd_trace`, `_armd_state`.
 
+**Step limit.** A program that never reaches `Larmd_exit` (any loop with no exit) would append
+one 96-byte record per instruction until the disk is full. `ARMD_MAX_STEPS` (default 1,000,000,
+about 96 MB of trace) bounds every run; the Driver sets it with `-DARMD_MAX_STEPS=<n>u` from
+`Driver.run(source:preload:maxSteps:in:)`. A run that hits it holds exactly `ARMD_MAX_STEPS`
+complete records, and the Driver still decodes them — the truncated trace is what shows where
+the program was spinning. Runtime exit codes:
+
+| Code | Meaning | `RunResult` |
+|---|---|---|
+| 0 | reached `Larmd_exit` | — |
+| 3 | step limit reached | `hitStepLimit == true` |
+| 4 | `trace.bin` could not be written | — |
+
+Any other nonzero status is a crash (a signal).
+
 ### 7.9 Emitted program shape
 
 ```asm
