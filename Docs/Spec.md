@@ -598,6 +598,12 @@ emits a diagnostic rather than emitting wrong code.
 - **D8 — `Operand2` shift amounts.** ARM7 shift-by-register uses the bottom 8 bits of Rs with
   saturating behaviour at ≥32. A64 `lslv`/`lsrv`/`asrv` use the bottom 5 bits and wrap.
   Shift amounts ≥ 32 are diagnosed `W012` where statically known.
+- **D9 — Self-branch halt.** An unconditional branch to its own label ends the run, mirroring the
+  conventional Keil halt idiom (`STOP B STOP`). It is traced once, then lowers to
+  `b Larmd_exit`. Only where no callee frame can be open (§7.5: its line is not `inCallee`),
+  since `Larmd_exit` pops the host prologue's frames; inside a subroutine it stays a loop. A
+  conditional self-branch (`BEQ STOP`) and loops of two or more instructions are unchanged and
+  end at the §7.8 step limit. No diagnostic: this is the expected idiom.
 
 ## 10. Test corpus
 

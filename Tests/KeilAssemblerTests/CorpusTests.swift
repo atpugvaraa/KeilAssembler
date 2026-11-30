@@ -431,3 +431,24 @@ END
     #expect(result.exitCode == 0)
     #expect(result.finalRegisters[9] == 11)
 }
+
+@Test func aKeilSelfBranchHaltEndsTheRunCleanly() throws {
+    // Spec §9 D9: `STOP B STOP` is how a Keil program conventionally ends. It
+    // used to spin until the trace filled the disk; now it traces once and exits.
+    let source = """
+        AREA PROGRAM, CODE, READONLY
+        ENTRY
+
+    MAIN
+    MOV R0, #1
+    STOP B STOP
+    END
+    """
+    let result = try Driver().run(source: source, preload: MemoryPreload())
+    let stopLine = source.split(separator: "\n", omittingEmptySubsequences: false)
+        .firstIndex { $0.hasPrefix("STOP") }
+    #expect(result.exitCode == 0)
+    #expect(result.hitStepLimit == false)
+    #expect(result.finalRegisters[0] == 1)
+    #expect(result.snapshots.last?.sourceLine == stopLine)
+}
