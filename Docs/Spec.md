@@ -487,6 +487,12 @@ script, no custom segments, no entitlements.
 the working directory. Each run gets its own directory containing the executable, the image, and
 the trace, so runs never collide and a run is fully reproducible from its directory alone.
 
+A directory the Driver created itself (`armd-<UUID>` in the temporary directory) is deleted once
+`trace.bin` has been read back, whatever the exit code, and on any error before that. A
+caller-supplied directory is never touched. `Driver.removeStaleRunDirectories()` deletes any
+`armd-*` directory older than 10 minutes, for what a force-quit or crashed app left behind; the
+age check keeps it off a run still in progress.
+
 ## 8. Diagnostics
 
 ```swift

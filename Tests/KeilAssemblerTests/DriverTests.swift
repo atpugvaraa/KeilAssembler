@@ -76,7 +76,6 @@ END
     // hit on top of its own bug. Unbuffered writes (the fix) make every write()
     // a whole record, so decoding after a crash always succeeds.
     let result = try Driver().run(source: recursiveCrashSource, preload: MemoryPreload())
-    defer { try? FileManager.default.removeItem(at: result.runDirectory) }   // crashed: kept, so clean up manually
     #expect(result.exitCode != 0)             // it really did crash
     #expect(result.snapshots.count > 0)       // and the trace survived anyway
 }
@@ -102,14 +101,12 @@ END
     #expect(FileManager.default.fileExists(atPath: result.runDirectory.path) == false)
 }
 
-@Test func aFailingRunKeepsItsRunDirectoryForDebugging() throws {
-    // The other half of the same fix: a run whose executable crashed is
-    // exactly when the directory's contents (the assembly, the built binary,
-    // whatever trace survived) are worth keeping for a postmortem.
+@Test func aCrashedRunAlsoDeletesItsOwnAutoCreatedRunDirectory() throws {
+    // Failed runs used to keep their directory "for a postmortem" nothing ever
+    // performed, so every crash leaked one into $TMPDIR (Spec §7.9).
     let result = try Driver().run(source: recursiveCrashSource, preload: MemoryPreload())
     #expect(result.exitCode != 0)
-    #expect(FileManager.default.fileExists(atPath: result.runDirectory.path) == true)
-    try? FileManager.default.removeItem(at: result.runDirectory)   // test cleanup
+    #expect(FileManager.default.fileExists(atPath: result.runDirectory.path) == false)
 }
 
 @Test func anExplicitlySuppliedRunDirectoryIsNeverDeleted() throws {
@@ -157,5 +154,28 @@ END
     #expect(result.hitStepLimit)
     #expect(result.exitCode == 3)
     #expect(result.snapshots.count == 1000)
+    #expect(FileManager.default.fileExists(atPath: result.runDirectory.path) == false)
 }
 
+// MARK: - Stale run directories from a force-quit or crashed app
+
+@Test func removeStaleRunDirectoriesDeletesOnlyOldOnes() throws {
+    let fileManager = FileManager.default
+    func makeDirectory() throws -> URL {
+        let url = fileManager.temporaryDirectory
+            .appendingPathComponent("armd-test-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    let stale = try makeDirectory()
+    let fresh = try makeDirectory()
+    defer { try? fileManager.removeItem(at: fresh) }
+    try fileManager.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(-60 * 60)], ofItemAtPath: stale.path
+    )
+
+    Driver.removeStaleRunDirectories()
+
+    #expect(fileManager.fileExists(atPath: stale.path) == false)
+    #expect(fileManager.fileExists(atPath: fresh.path) == true)
+}
