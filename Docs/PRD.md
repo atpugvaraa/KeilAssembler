@@ -103,6 +103,6 @@ already useful.
 | Risk | Mitigation |
 |---|---|
 | Lab source uses ARMASM forms the real assembler rejects | Accept-with-warning, and verify against a real Keil install (Spec §11) |
-| Barrel-shifter carry-out has no AArch64 equivalent | Explicitly out of scope; diagnosed, documented (Spec §9) |
+| Barrel-shifter carry-out has no AArch64 equivalent | Modelled with explicit carry extraction (Spec §9 D1) |
 | Scope creep toward a full emulator | Non-goals above are binding; every ARM7 behaviour is either lowered or diagnosed, never simulated |
 | Generated assembly is unreadable | Emit the ARM7 source line as a comment above each lowered block; snapshot-test the text |

@@ -46,6 +46,24 @@ enum Emitter {
         builder.instruction("str     w9, [x27, #\(cpsrOffset)]")
     }
 
+    /// The CPSR's C bit as 0 or 1 (Spec §9 D1).
+    static func loadCarry(into hostRegister: String, into builder: inout AssemblyBuilder) {
+        builder.instruction("ldr     \(hostRegister), [x27, #\(cpsrOffset)]")
+        builder.instruction("ubfx    \(hostRegister), \(hostRegister), #29, #1")
+    }
+
+    /// Spec §9 D1: after an S-suffixed logical op. A64's ANDS/BICS clear C and V, so
+    /// only N and Z come from the host; C is the shifter carry (0 or 1, in `carry`),
+    /// and V is the old V. Uses w9 and w12.
+    static func saveLogicalFlags(carry: String, into builder: inout AssemblyBuilder) {
+        builder.instruction("mrs     x9, nzcv")
+        builder.instruction("ldr     w12, [x27, #\(cpsrOffset)]")
+        builder.instruction("and     w12, w12, #0x10000000")
+        builder.instruction("orr     w9, w9, w12")
+        builder.instruction("orr     w9, w9, \(carry), lsl #29")
+        builder.instruction("str     w9, [x27, #\(cpsrOffset)]")
+    }
+
     /// `scratch` is a 32-bit host register name (`"w9"`, `"w12"`, ...); its 64-bit
     /// alias is derived for the `msr` (PSTATE's NZCV bits are addressed via the
     /// containing 64-bit register). Defaults to `w9`, the original scratch, so

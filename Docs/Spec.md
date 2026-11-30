@@ -271,11 +271,19 @@ A64 instruction is emitted. Uniform, and it sidesteps every A64 operand-encoding
 | `Rm, LSR #k` | … · `lsr w10, w10, #k` |
 | `Rm, ASR #k` | … · `asr w10, w10, #k` |
 | `Rm, ROR #k` | … · `ror w10, w10, #k` |
-| `Rm, LSL Rs` | `ldr w10, [x27,…]` · `ldr w11, [x27,…]` · `lslv w10, w10, w11` |
-| `Rm, LSR Rs` | … · `lsrv w10, w10, w11` |
-| `Rm, ASR Rs` | … · `asrv w10, w10, w11` |
+| `Rm, LSL Rs` | `ldr w10, [x27,…]` · `ldr w11, [x27,…]` · `and w11, w11, #0xff` · clamp to 33 · `lslv x12, x10, x11` · `mov w10, w12` |
+| `Rm, LSR Rs` | … · clamp to 33 · `lsrv x10, x10, x11` |
+| `Rm, ASR Rs` | … · clamp to 32 · `sxtw x10, w10` · `asrv x10, x10, x11` |
 | `Rm, ROR Rs` | … · `rorv w10, w10, w11` |
-| `Rm, RRX` | `ldr w10,…` · `ldr w11,[x27,#0x40]` · `msr nzcv,x11` · `rrx`-equivalent: `adc`-based sequence per §9 D1 |
+| `Rm, LSR #32` / `LSL #≥32` | `mov w10, wzr` |
+| `Rm, ASR #32` | `asr w10, w10, #31` |
+| `Rm, RRX` | `ldr w10,…` · `ldr w12, [x27,#0x40]` · `ubfx w12, w12, #29, #1` · `extr w10, w12, w10, #1` |
+
+Register-specified shifts use the bottom byte of Rs and run in 64 bits, so counts of 32 or more
+saturate as on ARM7 (§9 D8). For the S-suffixed logical ops (§9 D1), the old C is loaded into
+`w13` first and each form that defines a shifter carry-out overwrites it: `ubfx w13, w10, #bit, #1`
+for constant shifts, a `csel` on a zero count for register shifts, `and w13, w10, #1` for RRX
+(before `extr`), and `mov w13, #(imm >> 31)` for an immediate above `0xFF`.
 
 `movz`/`movk` is used unconditionally for immediates: always two instructions, always correct,
 no encoding analysis. ARM7-side legality is already enforced by §6.2.
@@ -310,8 +318,9 @@ suffix wraps the entire block in `b.<inverse> Lskip_N` … `Lskip_N:` per §6.1.
 | `MLA Rd, Rm, Rs, Rn` | `madd w11, w9, w10, w12` · `ST(Rd)` |
 
 `ORR`/`EOR`/`TEQ` have no flag-setting A64 form, so `S` is realised by a following
-`ands w11, w11, w11`, which sets N and Z and leaves C and V — matching ARM7, where logical
-operations without a shifted operand leave C and V unchanged.
+`ands w11, w11, w11`. A64's `ands`/`bics` set N and Z but clear C and V, so every flag-setting
+logical op (`MOVS`, `MVNS`, `ANDS`, `ORRS`, `EORS`, `BICS`, `TST`, `TEQ`) stores the CPSR as
+host N and Z, the old V, and the shifter carry from `w13` as C (§9 D1).
 
 **Memory.** The effective ARM7 address is computed into `w9`, then a single access through the
 memory base:
@@ -567,9 +576,8 @@ the row in the same commit as the code.**
 | `W002` | stray `,` after a data directive | Parser |
 | `W003` | `AREA` attribute ignored | Parser |
 | `W004` | `AREA` name declared more than once | Analyser |
-| `W010` | barrel-shifter carry not modelled (§9 D1) | Analyser |
 | `W011` | unaligned access not modelled (§9 D4) | Analyser |
-| `W012` | shift amount ≥ 32 (§9 D8) | Analyser |
+| `W012` | shift amount outside ARM7's encodable range (§9 D8) | Analyser |
 
 Next free error code: `E045`. Next free warning code: `W005` (or `W013` in the deviation band).
 
@@ -578,11 +586,13 @@ Next free error code: `E045`. Next free warning code: `W005` (or `W013` in the d
 Each is a deliberate, documented limit. Where a program's behaviour would differ, the analyser
 emits a diagnostic rather than emitting wrong code.
 
-- **D1 — Barrel-shifter carry-out.** On ARM7, a flag-setting data-processing instruction with a
-  shifted `Operand2` sets C from the shifter, not the ALU. AArch64 has no equivalent. `MOVS`,
-  `MVNS`, `ANDS`, `ORRS`, `EORS`, `BICS`, `TST`, `TEQ` with a shift emit `W010: carry flag result
-  of the barrel shifter is not modelled; C is unchanged`. N and Z are always correct. `ADDS`/
-  `SUBS`/`CMP`/`CMN` are unaffected — their C and V come from the ALU and match exactly.
+- **D1 — Barrel-shifter carry-out. Modelled.** `MOVS`, `MVNS`, `ANDS`, `ORRS`, `EORS`, `BICS`,
+  `TST`, `TEQ` set C to ARMv4T's `shifter_carry_out` (ARM ARM A5.1) and leave V unchanged. An
+  immediate with a non-zero rotation (any value above `0xFF`) gives C = bit 31; an unshifted
+  register, an immediate up to `0xFF`, or a shift count of 0 leaves C unchanged. `RRX` reads
+  the old C before the new one is written. `ADDS`/`SUBS`/`ADC`/`SBC`/`RSB`/`RSC`/`CMP`/`CMN`
+  take C and V from the ALU (C = 1 means no borrow for subtraction). `W010` is retired; an
+  `RRX` in an address offset is still `E036`.
 - **D2 — R15 / PC.** ARM7 reads of R15 yield the instruction address + 8. Not modelled. R15
   holds the synthetic ARM7 address of the current instruction, for display. Reading R15 as a data
   operand is `E021`.
@@ -595,9 +605,10 @@ emits a diagnostic rather than emitting wrong code.
 - **D6 — Modes and exceptions.** User mode only. No banked registers, SPSR, `SWI`/`SVC`,
   interrupts, or vector table.
 - **D7 — Timing.** No cycle counts, no wait states, no pipeline effects.
-- **D8 — `Operand2` shift amounts.** ARM7 shift-by-register uses the bottom 8 bits of Rs with
-  saturating behaviour at ≥32. A64 `lslv`/`lsrv`/`asrv` use the bottom 5 bits and wrap.
-  Shift amounts ≥ 32 are diagnosed `W012` where statically known.
+- **D8 — `Operand2` shift amounts. Modelled.** Shift-by-register uses the bottom 8 bits of Rs and
+  saturates at ≥32 as on ARM7 (§7.4 does the shift in 64 bits; A64's own 5-bit count would wrap).
+  `LSR #32` and `ASR #32` are legal. A constant outside ARM7's encodable range (`LSL`/`ROR` > 31,
+  `LSR`/`ASR` > 32) is diagnosed `W012` and lowered with the same saturating semantics.
 - **D9 — Self-branch halt.** An unconditional branch to its own label ends the run, mirroring the
   conventional Keil halt idiom (`STOP B STOP`). It is traced once, then lowers to
   `b Larmd_exit`. Only where no callee frame can be open (§7.5: its line is not `inCallee`),

@@ -5,11 +5,15 @@ enum Lowering {
     /// Spec §7.4. Operand2 is always materialised into w10, then the plain register
     /// form of the A64 instruction is emitted. Uniform, and it sidesteps every A64
     /// operand-encoding restriction.
+    ///
+    /// `carryOut` (Spec §9 D1): the caller has put the old C (0 or 1) in w13; every
+    /// form whose ARM7 shifter_carry_out is defined overwrites it, the rest leave it.
     static func materialiseOperand2(
         _ operand2: Operand2,
         symbols: SymbolTable,
         address: UInt32,
         range: SourceRange,
+        carryOut: Bool = false,
         into builder: inout AssemblyBuilder,
         diagnostics: inout DiagnosticBag
     ) {
@@ -20,6 +24,8 @@ enum Lowering {
                 range: range, diagnostics: &diagnostics
             ) ?? 0
             Emitter.materialiseImmediate(value, into: "w10", into: &builder)
+            // Anything above 0xFF needs a non-zero rotation, so C = bit 31.
+            if carryOut, value > 0xFF { builder.instruction("mov     w13, #\(value >> 31)") }
 
         case .register(let number):
             Emitter.loadRegister(number, into: "w10", into: &builder)
@@ -28,18 +34,17 @@ enum Lowering {
             Emitter.loadRegister(number, into: "w10", into: &builder)
 
             if shift.kind == .rrx {
-                diagnostics.emit(Diagnostic(
-                    severity: .error, code: "E036",
-                    message: "RRX is not lowered in this milestone",
-                    range: range,
-                    note: "Spec §7.4 leaves the RRX sequence undefined; see Spec §9 D1"
-                ))
+                // Old C is read from the CPSR before anything writes the new one.
+                builder.instruction("ldr     w12, [x27, #\(Emitter.cpsrOffset)]")
+                builder.instruction("ubfx    w12, w12, #29, #1")
+                if carryOut { builder.instruction("and     w13, w10, #1") }
+                builder.instruction("extr    w10, w12, w10, #1")
                 return
             }
 
             if let amountRegister = shift.amountRegister {
                 Emitter.loadRegister(amountRegister, into: "w11", into: &builder)
-                builder.instruction("\(pad(shift.kind.variableMnemonic))w10, w10, w11")
+                shiftByRegister(shift.kind, carryOut: carryOut, into: &builder)
                 return
             }
 
@@ -48,7 +53,79 @@ enum Lowering {
                     amountExpression, symbols: symbols, here: address,
                     range: range, diagnostics: &diagnostics
                   ) else { return }
-            builder.instruction("\(pad(shift.kind.rawValue))w10, w10, #\(amount)")
+            shiftByImmediate(shift.kind, amount, carryOut: carryOut, into: &builder)
+        }
+    }
+
+    /// ARM7 shift of w10 by a constant. 1–31 is the plain A64 shift; LSR/ASR #32 (and
+    /// anything larger) saturate as ARM7 does. Amount 0 is no shift, C unchanged.
+    static func shiftByImmediate(_ kind: ShiftKind, _ n: UInt32, carryOut: Bool, into builder: inout AssemblyBuilder) {
+        guard n > 0 else { return }
+        func carryBit(_ bit: UInt32) {
+            if carryOut { builder.instruction("ubfx    w13, w10, #\(bit), #1") }
+        }
+        switch kind {
+        case .ror:
+            if n % 32 != 0 { builder.instruction("ror     w10, w10, #\(n % 32)") }
+            carryBit(31)                      // bit 31 of the result = Rm[(n % 32) - 1]
+        case .asr:
+            carryBit(min(n, 32) - 1)
+            builder.instruction("asr     w10, w10, #\(min(n, 31))")
+        case .lsl, .lsr:
+            if n < 32 {
+                carryBit(kind == .lsl ? 32 - n : n - 1)
+                builder.instruction("\(pad(kind.rawValue))w10, w10, #\(n)")
+            } else {
+                if n == 32 { carryBit(kind == .lsl ? 0 : 31) }
+                else if carryOut { builder.instruction("mov     w13, wzr") }
+                builder.instruction("mov     w10, wzr")
+            }
+        case .rrx:
+            break                             // handled by the caller
+        }
+    }
+
+    /// ARM7 shift of w10 by the bottom byte of w11. Done in 64 bits so a count of
+    /// 32 or more saturates like ARM7 instead of wrapping like A64's 5-bit count.
+    /// Uses w12 as scratch. A count of 0 leaves w10 and C alone.
+    static func shiftByRegister(_ kind: ShiftKind, carryOut: Bool, into builder: inout AssemblyBuilder) {
+        builder.instruction("and     w11, w11, #0xff")
+        func clamp(_ limit: Int) {
+            builder.instruction("cmp     w11, #\(limit)")
+            builder.instruction("mov     w12, #\(limit)")
+            builder.instruction("csel    w11, w11, w12, lo")
+        }
+        func selectCarry() {
+            builder.instruction("and     w12, w12, #1")
+            builder.instruction("cmp     w11, #0")
+            builder.instruction("csel    w13, w12, w13, ne")
+        }
+        switch kind {
+        case .lsl:
+            clamp(33)
+            builder.instruction("lslv    x12, x10, x11")
+            builder.instruction("mov     w10, w12")
+            if carryOut {
+                builder.instruction("lsr     x12, x12, #32")      // C = Rm[32 - n]
+                selectCarry()
+            }
+        case .lsr, .asr:
+            clamp(kind == .lsr ? 33 : 32)
+            if kind == .asr { builder.instruction("sxtw    x10, w10") }
+            if carryOut {
+                builder.instruction("sub     w12, w11, #1")       // C = Rm[n - 1]
+                builder.instruction("\(pad(kind.variableMnemonic))x12, x10, x12")
+                selectCarry()
+            }
+            builder.instruction("\(pad(kind.variableMnemonic))x10, x10, x11")
+        case .ror:
+            builder.instruction("rorv    w10, w10, w11")
+            if carryOut {
+                builder.instruction("lsr     w12, w10, #31")      // C = result[31]
+                selectCarry()
+            }
+        case .rrx:
+            break
         }
     }
 
@@ -280,7 +357,9 @@ extension Lowering {
                 emitReturn(frame, range: range, into: &builder, diagnostics: &diagnostics)
                 return
             }
-            materialise(source, symbols: symbols, address: address, range: range, into: &builder, diagnostics: &diagnostics)
+            let shifterCarry = setsShifterCarry(instruction)
+            if shifterCarry { Emitter.loadCarry(into: "w13", into: &builder) }
+            materialise(source, symbols: symbols, address: address, range: range, carryOut: shifterCarry, into: &builder, diagnostics: &diagnostics)
             if instruction.mnemonic == .mvn {
                 builder.instruction("mvn     w11, w10")
                 if instruction.setsFlags { builder.instruction("ands    w11, w11, w11") }
@@ -290,7 +369,8 @@ extension Lowering {
                 builder.instruction("mov     w11, w10")
             }
             Emitter.storeRegister(destination, from: "w11", into: &builder)
-            if instruction.setsFlags { Emitter.saveFlags(into: &builder) }
+            if shifterCarry { Emitter.saveLogicalFlags(carry: "w13", into: &builder) }
+            else if instruction.setsFlags { Emitter.saveFlags(into: &builder) }
 
         case .add, .adc, .sub, .sbc, .rsb, .rsc, .and, .orr, .eor, .bic:
             guard case .register(let destination)? = instruction.operands.first,
@@ -298,8 +378,10 @@ extension Lowering {
                   let second = instruction.operands.dropFirst(2).first else {
                 unsupported(instruction, into: &diagnostics); return
             }
+            let shifterCarry = setsShifterCarry(instruction)
+            if shifterCarry { Emitter.loadCarry(into: "w13", into: &builder) }
             Emitter.loadRegister(first, into: "w9", into: &builder)
-            materialise(second, symbols: symbols, address: address, range: range, into: &builder, diagnostics: &diagnostics)
+            materialise(second, symbols: symbols, address: address, range: range, carryOut: shifterCarry, into: &builder, diagnostics: &diagnostics)
             // R2 (re-review, CRITICAL): `restoreFlags`'s default scratch (w9) is
             // exactly the register `Rn` was just loaded into above — using it here
             // would overwrite Rn with the CPSR word before `arithmetic(instruction)`
@@ -309,15 +391,18 @@ extension Lowering {
             builder.instruction(arithmetic(instruction))
             if needsExplicitFlagSet(instruction) { builder.instruction("ands    w11, w11, w11") }
             Emitter.storeRegister(destination, from: "w11", into: &builder)
-            if instruction.setsFlags { Emitter.saveFlags(into: &builder) }
+            if shifterCarry { Emitter.saveLogicalFlags(carry: "w13", into: &builder) }
+            else if instruction.setsFlags { Emitter.saveFlags(into: &builder) }
 
         case .cmp, .cmn, .tst, .teq:
             guard case .register(let first)? = instruction.operands.first,
                   let second = instruction.operands.dropFirst().first else {
                 unsupported(instruction, into: &diagnostics); return
             }
+            let shifterCarry = setsShifterCarry(instruction)
+            if shifterCarry { Emitter.loadCarry(into: "w13", into: &builder) }
             Emitter.loadRegister(first, into: "w9", into: &builder)
-            materialise(second, symbols: symbols, address: address, range: range, into: &builder, diagnostics: &diagnostics)
+            materialise(second, symbols: symbols, address: address, range: range, carryOut: shifterCarry, into: &builder, diagnostics: &diagnostics)
             switch instruction.mnemonic {
             case .cmp: builder.instruction("subs    wzr, w9, w10")
             case .cmn: builder.instruction("adds    wzr, w9, w10")
@@ -326,7 +411,8 @@ extension Lowering {
                 builder.instruction("eor     w11, w9, w10")
                 builder.instruction("ands    wzr, w11, w11")
             }
-            Emitter.saveFlags(into: &builder)
+            if shifterCarry { Emitter.saveLogicalFlags(carry: "w13", into: &builder) }
+            else { Emitter.saveFlags(into: &builder) }
 
         case .mul, .mla:
             // Rm/Rs/Rn here are read as data, never a destination, so each one may
@@ -621,6 +707,16 @@ extension Lowering {
 
     // MARK: - Helpers
 
+    /// Spec §9 D1: flag-setting logical ops take C from the barrel shifter and leave
+    /// V alone. Arithmetic ops (and CMP/CMN) take C and V from the ALU.
+    static func setsShifterCarry(_ instruction: Instruction) -> Bool {
+        switch instruction.mnemonic {
+        case .tst, .teq: true
+        case .mov, .mvn, .and, .orr, .eor, .bic: instruction.setsFlags
+        default: false
+        }
+    }
+
     /// Spec §7.5: these read C from the CPSR before operating.
     static let carryConsuming: Set<Mnemonic> = [.adc, .sbc, .rsc]
 
@@ -674,6 +770,7 @@ extension Lowering {
         symbols: SymbolTable,
         address: UInt32,
         range: SourceRange,
+        carryOut: Bool = false,
         into builder: inout AssemblyBuilder,
         diagnostics: inout DiagnosticBag
     ) {
@@ -681,7 +778,7 @@ extension Lowering {
         case .register(let number):
             Emitter.loadRegister(number, into: "w10", into: &builder)
         case .operand2(let operand2):
-            materialiseOperand2(operand2, symbols: symbols, address: address, range: range, into: &builder, diagnostics: &diagnostics)
+            materialiseOperand2(operand2, symbols: symbols, address: address, range: range, carryOut: carryOut, into: &builder, diagnostics: &diagnostics)
         default:
             diagnostics.emit(Diagnostic(
                 severity: .error, code: "E037",
