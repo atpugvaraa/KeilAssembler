@@ -26,10 +26,10 @@ public struct RunResult: Sendable {
     /// (exit code 3). Its snapshots are still decoded: they show where it looped.
     public let hitStepLimit: Bool
     public let standardError: String
-    /// The directory this run's executable, `image.bin`, and `trace.bin` live
-    /// in (Spec §7.9). `Driver.run` deletes its own auto-created directory on
-    /// a successful (exit code 0) run — this is only useful for a caller-
-    /// supplied directory, or for inspecting a failed run before cleaning up.
+    /// The directory this run's executable, `image.bin`, and `trace.bin` lived
+    /// in (Spec §7.9). An auto-created one has already been deleted by the time
+    /// `Driver.run` returns, whatever the exit code — this is only useful for a
+    /// caller-supplied directory.
     public let runDirectory: URL
     /// The analysed program's data image, then `preload.entries` in that order —
     /// a preload entry overwrites a `DCD` at the same address (Spec §5.3). Fed to
@@ -97,10 +97,15 @@ public struct Driver: Sendable {
         }
 
         // Spec §7.9: an auto-created directory is this call's own temp scratch
-        // space and gets cleaned up on success below; a caller-supplied one is
-        // caller-owned and must never be touched, successful run or not.
+        // space, deleted once `trace.bin` has been read back — whatever the exit
+        // code, and on any throw below (clang, a write, TraceDecoder). Nothing
+        // reads it afterwards; keeping failed runs for a postmortem is how stale
+        // directories piled up in $TMPDIR. A caller-supplied one is caller-owned
+        // and must never be touched. `try?`: cleanup failing must never turn a
+        // run into a thrown error.
         let ownsDirectory = directory == nil
         let runDirectory = try directory ?? makeRunDirectory()
+        defer { if ownsDirectory { try? FileManager.default.removeItem(at: runDirectory) } }
         PerfLog.info("run directory: \(runDirectory.path)")
 
         let assemblyURL = runDirectory.appendingPathComponent("program.s")
@@ -144,15 +149,6 @@ public struct Driver: Sendable {
         let traceData = (try? Data(contentsOf: traceURL)) ?? Data()
         let snapshots = try TraceDecoder.decode(traceData)
 
-        // A successful run has no further debugging use for its own auto-created
-        // directory; a failing one (nonzero exit — a crash, since nothing in this
-        // subset can fail any other way) is exactly when its contents are worth
-        // keeping for a postmortem. `try?`: cleanup failing must never turn a
-        // successful run into a thrown error.
-        if ownsDirectory, execution.status == 0 {
-            try? FileManager.default.removeItem(at: runDirectory)
-        }
-
         return RunResult(
             snapshots: snapshots,
             diagnostics: diagnostics.diagnostics,
@@ -172,6 +168,25 @@ public struct Driver: Sendable {
     /// `-DARMD_MAX_STEPS` sets the runtime's step limit (Spec §7.8).
     static func clangBuildArguments(executable: String, assembly: String, runtime: String, maxSteps: UInt32) -> [String] {
         ["-Wall", "-Wextra", "-DARMD_MAX_STEPS=\(maxSteps)u", "-o", executable, assembly, runtime]
+    }
+
+    /// Deletes every `armd-*` directory in the temporary directory last modified
+    /// more than 10 minutes ago — what a force-quit or crashed app left behind,
+    /// since `run`'s own cleanup never got to run. The age check keeps it off a
+    /// run still in progress, including a concurrent `swift test`.
+    public static func removeStaleRunDirectories() {
+        let fileManager = FileManager.default
+        let cutoff = Date().addingTimeInterval(-10 * 60)
+        let entries = (try? fileManager.contentsOfDirectory(
+            at: fileManager.temporaryDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]
+        )) ?? []
+        for url in entries where url.lastPathComponent.hasPrefix("armd-") {
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey]),
+                  values.isDirectory == true,
+                  let modified = values.contentModificationDate, modified < cutoff else { continue }
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     /// Whether this Mac can actually build, checked by building.
