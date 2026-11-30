@@ -425,25 +425,6 @@ extension Analyser {
                         note: "Spec §9 D2: R15 holds a synthetic address for display only"
                     ))
                 }
-                // Spec §9 D1 names an exact set: MOVS, ANDS, ORRS, EORS, BICS, TST, TEQ
-                // source C from the shifter. ADDS/SUBS/CMP/CMN are explicitly excluded
-                // — their C/V come from the ALU's add/subtract and are unaffected, even
-                // though `mnemonic.isComparison` (cmp/cmn/tst/teq) would otherwise lump
-                // CMP/CMN in here too.
-                let sourcesCarryFromShifter: Bool
-                switch instruction.mnemonic {
-                case .tst, .teq: sourcesCarryFromShifter = true
-                case .mov, .mvn, .and, .orr, .eor, .bic: sourcesCarryFromShifter = instruction.setsFlags
-                default: sourcesCarryFromShifter = false
-                }
-                if sourcesCarryFromShifter {
-                    diagnostics.emit(Diagnostic(
-                        severity: .warning, code: "W010",
-                        message: "carry flag result of the barrel shifter is not modelled; C is unchanged",
-                        range: instruction.range,
-                        note: "Spec §9 D1. N and Z are correct."
-                    ))
-                }
                 if let amount = shift.amount {
                     var scratch = diagnostics
                     let value = ExpressionEvaluator.evaluate(
@@ -451,12 +432,14 @@ extension Analyser {
                         range: instruction.range, diagnostics: &scratch
                     )
                     diagnostics = scratch
-                    if let value, value >= 32 {
+                    // ARM7 encodes LSL/ROR #0–31 and LSR/ASR #1–32.
+                    let limit: UInt32 = (shift.kind == .lsr || shift.kind == .asr) ? 32 : 31
+                    if let value, value > limit {
                         diagnostics.emit(Diagnostic(
                             severity: .warning, code: "W012",
-                            message: "shift amount \(value) is 32 or greater",
+                            message: "shift amount \(value) is out of range for \(shift.kind.rawValue.uppercased())",
                             range: instruction.range,
-                            note: "Spec §9 D8: ARM7 saturates, A64 wraps at 32"
+                            note: "Spec §9 D8: lowered with ARM7's saturating shift semantics"
                         ))
                     }
                 }

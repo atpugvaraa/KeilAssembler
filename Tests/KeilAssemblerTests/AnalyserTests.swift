@@ -509,16 +509,18 @@ private func analyse(_ source: String) -> (AnalysedProgram, DiagnosticBag) {
     #expect(bag.hasErrors)
 }
 
-@Test func analyserWarnsAboutUnmodelledShifterCarry() {
-    // Spec §9 D1.
+@Test func analyserNoLongerWarnsAboutShifterCarry() {
+    // Spec §9 D1: shifter carry is modelled, so W010 is gone.
     let (_, bag) = analyse("""
         AREA PROGRAM, CODE, READONLY
         ENTRY
     MAIN
         MOVS R3, R1, LSL #2
+        MVNS R3, R1, LSL #2
+        TST R1, R2, LSL #2
     """)
     #expect(bag.hasErrors == false)
-    #expect(bag.diagnostics.map(\.code).contains("W010"))
+    #expect(bag.diagnostics.map(\.code).contains("W010") == false)
 }
 
 @Test func analyserRejectsReadingR15AsData() {
@@ -604,53 +606,6 @@ private func analyse(_ source: String) -> (AnalysedProgram, DiagnosticBag) {
     #expect(bag.diagnostics.map(\.code) == ["E031"])
 }
 
-@Test func analyserDoesNotWarnAboutShifterCarryWhenFlagsAreNotSet() {
-    // The negative twin of analyserWarnsAboutUnmodelledShifterCarry: a shifted
-    // Operand2 on a plain (non-S) MOV never sets flags, so C is never read from the
-    // shifter in the first place — W010 would be a false positive here. A wrong
-    // implementation that warned on any shifted operand regardless of `setsFlags`
-    // (or that mixed up `&&` for `||`, e.g. requiring flags-set *and* comparison)
-    // would fail this.
-    let (_, bag) = analyse("""
-        AREA PROGRAM, CODE, READONLY
-        ENTRY
-    MAIN
-        MOV R3, R1, LSL #2
-    """)
-    #expect(bag.diagnostics.map(\.code).contains("W010") == false)
-}
-
-@Test func analyserWarnsAboutShifterCarryOnTstEvenWithoutTheSSuffix() {
-    // TST/TEQ always set flags whether or not `S` is written (Spec §6.3), and they
-    // are in D1's "logical" family that sources C from the shifter — so
-    // `instruction.setsFlags` alone is not enough to gate W010 for them. A wrong
-    // implementation that only tested `setsFlags` would miss this, since the parser
-    // never sets `setsFlags` true for an unsuffixed TST.
-    let (_, bag) = analyse("""
-        AREA PROGRAM, CODE, READONLY
-        ENTRY
-    MAIN
-        TST R1, R2, LSL #2
-    """)
-    #expect(bag.diagnostics.map(\.code).contains("W010"))
-}
-
-@Test func analyserDoesNotWarnAboutShifterCarryOnCmpOrAdds() {
-    // Spec §9 D1, verbatim: "ADDS/SUBS/CMP/CMN are unaffected — their C and V come
-    // from the ALU and match exactly." A wrong implementation that gated W010 on
-    // `mnemonic.isComparison` (cmp/cmn/tst/teq) rather than the exact logical-family
-    // list D1 names would wrongly warn on CMP and ADDS here, since `isComparison`
-    // lumps CMP in with TST/TEQ despite the spec explicitly excluding it.
-    let (_, bag) = analyse("""
-        AREA PROGRAM, CODE, READONLY
-        ENTRY
-    MAIN
-        CMP R1, R2, LSL #2
-        ADDS R3, R1, R2, LSL #2
-    """)
-    #expect(bag.diagnostics.map(\.code).contains("W010") == false)
-}
-
 @Test func analyserWarnsAboutAShiftAmountOfExactlyThirtyTwo() {
     // Pins the >= 32 boundary exactly (not > 32): 32 itself must warn. A wrong
     // implementation guarding `> 32` instead of `>= 32` would silently accept it,
@@ -663,6 +618,18 @@ private func analyse(_ source: String) -> (AnalysedProgram, DiagnosticBag) {
         MOV R1, R2, LSL #32
     """)
     #expect(bag.diagnostics.map(\.code).contains("W012"))
+}
+
+@Test func analyserDoesNotWarnAboutLsrOrAsrByThirtyTwo() {
+    // LSR/ASR #32 are legal ARM7 encodings (Spec §9 D8).
+    let (_, bag) = analyse("""
+        AREA PROGRAM, CODE, READONLY
+        ENTRY
+    MAIN
+        MOV R1, R2, LSR #32
+        MOV R1, R2, ASR #32
+    """)
+    #expect(bag.diagnostics.map(\.code).contains("W012") == false)
 }
 
 @Test func analyserDoesNotWarnAboutAShiftAmountJustBelowThirtyTwo() {
@@ -862,23 +829,6 @@ private func analyse(_ source: String) -> (AnalysedProgram, DiagnosticBag) {
     """)
     #expect(bag.diagnostics.map(\.code).contains("E021") == false)
     #expect(bag.hasErrors == false)
-}
-
-// MARK: - Final fix wave: MVN was missing from the shifter-carry (Spec §9 D1) set
-
-@Test func analyserWarnsAboutUnmodelledShifterCarryOnMvns() {
-    // Spec §9 D1 names MOVS, ANDS, ORRS, EORS, BICS, TST, TEQ. MVN is a
-    // data-processing mnemonic with a flag-setting form and a shifted operand
-    // just like MOV, sourcing carry from the same barrel shifter on real
-    // ARM7 — but `.mvn` was missing from `sourcesCarryFromShifter`'s switch, so
-    // `MVNS Rd, Rm, LSL #2` fell to `default: false` and got no W010 at all.
-    let (_, bag) = analyse("""
-        AREA PROGRAM, CODE, READONLY
-        ENTRY
-    MAIN
-        MVNS R3, R1, LSL #2
-    """)
-    #expect(bag.diagnostics.map(\.code).contains("W010"))
 }
 
 // MARK: - Final fix wave: EQU must not silently resolve '.' against a bogus position

@@ -122,7 +122,7 @@ private func materialise(_ operand2: Operand2) -> String {
     let text = materialise(.shifted(register: 1, shift: ShiftSpec(kind: .lsr, amountRegister: 2)))
     #expect(text.contains("ldr     w10, [x27, #4]"))
     #expect(text.contains("ldr     w11, [x27, #8]"))
-    #expect(text.contains("lsrv    w10, w10, w11"))
+    #expect(text.contains("lsrv    x10, x10, x11"))
 }
 
 // The brief pins LSL-by-immediate and LSR-by-register. A `variableMnemonic` that
@@ -141,35 +141,25 @@ private func materialise(_ operand2: Operand2) -> String {
 
 @Test func shiftByRegisterCoversEveryVariableKind() {
     #expect(materialise(.shifted(register: 1, shift: ShiftSpec(kind: .lsl, amountRegister: 2)))
-        .contains("lslv    w10, w10, w11"))
+        .contains("lslv    x12, x10, x11"))
     #expect(materialise(.shifted(register: 1, shift: ShiftSpec(kind: .asr, amountRegister: 2)))
-        .contains("asrv    w10, w10, w11"))
+        .contains("asrv    x10, x10, x11"))
     #expect(materialise(.shifted(register: 1, shift: ShiftSpec(kind: .ror, amountRegister: 2)))
         .contains("rorv    w10, w10, w11"))
 }
 
-@Test func rrxIsDiagnosedNotLowered() {
-    // Spec §7.4's RRX row defers to §9 D1, which never defines the sequence. A
-    // real implementation must refuse via E036, not guess and emit wrong output —
-    // so this checks the diagnostic itself, not just "no crash".
+@Test func rrxRotatesTheOldCarryIntoBit31() {
+    // Spec §7.4: RRX reads the old C from the CPSR, then extr puts it on top.
     var builder = AssemblyBuilder()
     var bag = DiagnosticBag()
-    let range = SourceRange(line: 3, column: 5, length: 1)
     Lowering.materialiseOperand2(
         .shifted(register: 1, shift: ShiftSpec(kind: .rrx)),
-        symbols: SymbolTable(), address: 0, range: range,
+        symbols: SymbolTable(), address: 0, range: SourceRange(line: 3, column: 5, length: 1),
         into: &builder, diagnostics: &bag
     )
-    #expect(bag.hasErrors)
-    let diagnostic = bag.diagnostics.first { $0.code == "E036" }
-    #expect(diagnostic?.severity == .error)
-    #expect(diagnostic?.range == range)
-    // Spec §7.4's RRX row defers to §9 D1 (shifter-carry), not §12 ("Alternatives
-    // considered") — pin the correct cross-reference so a copy-paste slip regresses loudly.
-    #expect(diagnostic?.note == "Spec §7.4 leaves the RRX sequence undefined; see Spec §9 D1")
-    // The register load still happens before the diagnosis; no shift instruction follows.
-    #expect(builder.text.contains("ldr     w10, [x27, #4]"))
-    #expect(!builder.text.contains("rrx"))
+    #expect(bag.hasErrors == false)
+    #expect(builder.text.contains("ubfx    w12, w12, #29, #1"))
+    #expect(builder.text.contains("extr    w10, w12, w10, #1"))
 }
 
 @Test func padColumnAlignsMnemonicsUnderEightCharacters() {
