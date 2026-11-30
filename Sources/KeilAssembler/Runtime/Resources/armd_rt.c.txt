@@ -8,9 +8,19 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define ARM7_ADDRESS_SPACE (1ULL << 32)   // Spec §7.8: the whole 32-bit space
 #define ARM7_STACK_TOP     0x00100000u    // Spec §3
+
+// Spec §7.8: a program that never reaches `Larmd_exit` would otherwise append
+// one 96-byte record per instruction until the disk is full. The Driver passes
+// its own limit with `-DARMD_MAX_STEPS=<n>u`; this default covers a bare build.
+#ifndef ARMD_MAX_STEPS
+#define ARMD_MAX_STEPS 1000000u
+#endif
+#define ARMD_EXIT_STEP_LIMIT 3
+#define ARMD_EXIT_TRACE_WRITE_FAILED 4
 
 struct ARMdState {          // Spec §7.2 — offsets are normative
     uint32_t r[16];         // 0x00 .. 0x3C
@@ -44,6 +54,8 @@ struct ARMdState armd_state;
 static uint8_t *armd_memory;
 static FILE *armd_trace_file;
 static uint32_t armd_sequence;
+
+void armd_fini(void);   // called by armd_trace's early exits, defined below
 
 /// Loads `image.bin`: repeated (u32 address, u32 length, bytes, pad to 4).
 /// Blobs are applied in file order, so later blobs overwrite earlier ones.
@@ -94,6 +106,15 @@ void *armd_init(void) {
 void armd_trace(uint32_t line, uint32_t storeAddr, uint32_t storeWidth) {
     if (!armd_trace_file) { return; }
 
+    // Checked before building the record, so the trace holds exactly
+    // ARMD_MAX_STEPS complete records. `_exit`, not `exit`: the trace is
+    // already closed by `armd_fini`, and nothing else needs atexit handlers.
+    if (armd_sequence >= ARMD_MAX_STEPS) {
+        fprintf(stderr, "armd: step limit of %u instructions reached; the program never reached its end\n", ARMD_MAX_STEPS);
+        armd_fini();
+        _exit(ARMD_EXIT_STEP_LIMIT);
+    }
+
     struct ARMdTraceRecord record;
     memset(&record, 0, sizeof(record));
     record.seq        = armd_sequence++;
@@ -115,7 +136,13 @@ void armd_trace(uint32_t line, uint32_t storeAddr, uint32_t storeWidth) {
         else if (storeWidth == 4) { memcpy(&record.storeValue, armd_memory + storeAddr, 4); }
     }
 
-    fwrite(&record, sizeof(record), 1, armd_trace_file);
+    // A failed write (a full disk) must end the run, not keep it spinning on
+    // a trace that can no longer grow.
+    if (fwrite(&record, sizeof(record), 1, armd_trace_file) != 1) {
+        fprintf(stderr, "armd: could not write trace.bin (disk full?)\n");
+        armd_fini();
+        _exit(ARMD_EXIT_TRACE_WRITE_FAILED);
+    }
 }
 
 void armd_fini(void) {
