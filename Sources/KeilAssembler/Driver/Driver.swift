@@ -16,7 +16,15 @@ public struct CompileResult: Sendable {
 public struct RunResult: Sendable {
     public let snapshots: [MachineSnapshot]
     public let diagnostics: [Diagnostic]
+    /// The program's exit status (Spec §7.8). Besides 0 for a normal end and a
+    /// crash's nonzero status, the runtime itself exits with:
+    /// - 3: the step limit was reached (`hitStepLimit`); the trace holds exactly
+    ///   `maxSteps` records, ending wherever the program was spinning.
+    /// - 4: `trace.bin` could not be written (a full disk).
     public let exitCode: Int32
+    /// The run stopped at `Driver.run`'s `maxSteps` instead of reaching its end
+    /// (exit code 3). Its snapshots are still decoded: they show where it looped.
+    public let hitStepLimit: Bool
     public let standardError: String
     /// The directory this run's executable, `image.bin`, and `trace.bin` live
     /// in (Spec §7.9). `Driver.run` deletes its own auto-created directory on
@@ -76,6 +84,7 @@ public struct Driver: Sendable {
     public func run(
         source: String,
         preload: MemoryPreload,
+        maxSteps: UInt32 = 1_000_000,
         in directory: URL? = nil
     ) throws -> RunResult {
         var diagnostics = DiagnosticBag()
@@ -122,7 +131,8 @@ public struct Driver: Sendable {
             try invoke(clangURL, arguments: Self.clangBuildArguments(
                 executable: executableURL.path,
                 assembly: assemblyURL.path,
-                runtime: runtimeURL.path
+                runtime: runtimeURL.path,
+                maxSteps: maxSteps
             ), in: runDirectory, tool: "clang")
         }
 
@@ -147,6 +157,7 @@ public struct Driver: Sendable {
             snapshots: snapshots,
             diagnostics: diagnostics.diagnostics,
             exitCode: execution.status,
+            hitStepLimit: execution.status == 3,
             standardError: execution.errorOutput,
             runDirectory: runDirectory,
             initialMemory: analysed.dataImage.map { (address: $0.address, bytes: $0.bytes) } + preload.entries
@@ -158,8 +169,9 @@ public struct Driver: Sendable {
     /// generated assembly and the runtime should build clean under real
     /// warnings, not just "no errors" — this doesn't add `-Werror`, so a warning
     /// still can't fail the build, only surface in `standardError`.
-    static func clangBuildArguments(executable: String, assembly: String, runtime: String) -> [String] {
-        ["-Wall", "-Wextra", "-o", executable, assembly, runtime]
+    /// `-DARMD_MAX_STEPS` sets the runtime's step limit (Spec §7.8).
+    static func clangBuildArguments(executable: String, assembly: String, runtime: String, maxSteps: UInt32) -> [String] {
+        ["-Wall", "-Wextra", "-DARMD_MAX_STEPS=\(maxSteps)u", "-o", executable, assembly, runtime]
     }
 
     /// Whether this Mac can actually build, checked by building.
